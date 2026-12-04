@@ -15,12 +15,17 @@ What it can produce without any extra software:
           (older uploads). Otherwise an MP3 has to be produced by decoding
           and re-encoding, which needs ffmpeg.
 
-    wav   Needs ffmpeg. Decode + repackage as PCM.
-    ogg   Needs ffmpeg. Decode + encode Vorbis.
+    wav   Decode + repackage as PCM. Needs ffmpeg.
+    ogg   Decode + encode Vorbis. Needs ffmpeg.
 
-ffmpeg is used automatically whenever it is on PATH. Without it, mp3/wav/ogg
-requests fail loudly before any download starts rather than handing back a
-file with the wrong extension.
+ffmpeg is looked for in this order: `--ffmpeg PATH`, the copy this script
+downloaded earlier (`%LOCALAPPDATA%/scdl/ffmpeg/ffmpeg.exe`), then PATH. If it
+is genuinely absent, the first request for mp3/wav/ogg fetches a static Windows
+build once (~80 MB, official BtbN release), verifies that it runs, and caches it.
+`--no-fetch-ffmpeg` turns that off; `--fetch-ffmpeg` does it up front.
+
+HLS tracks are fetched in parallel — a 40-minute set is a few hundred
+four-second segments, and one connection at a time wastes most of the duration.
 
 Usage
 -----
@@ -32,21 +37,26 @@ Usage
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+VERSION = "1.1.0"
 
 API_V2 = "https://api-v2.soundcloud.com"
 SITE = "https://soundcloud.com"
@@ -352,7 +362,6 @@ def parse_playlist(text: str) -> tuple[list[str], str | None]:
     """Return (segment uris, init uri) from a media playlist."""
     segments: list[str] = []
     init: str | None = None
-    base = None
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -372,12 +381,56 @@ def parse_playlist(text: str) -> tuple[list[str], str | None]:
     return segments, init
 
 
+def is_master_playlist(text: str) -> bool:
+    return "#EXT-X-STREAM-INF" in text
+
+
+def pick_master_variant(text: str) -> str:
+    """
+    A master playlist lists renditions as BANDWIDTH + URI pairs. SoundCloud
+    occasionally hands one back for newer uploads; the highest bandwidth is the
+    one the player would have chosen anyway.
+    """
+    best_uri = ""
+    best_bandwidth = -1
+    pending = -1
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-STREAM-INF"):
+            match = re.search(r"BANDWIDTH=(\d+)", line)
+            pending = int(match.group(1)) if match else 0
+            continue
+        if line.startswith("#"):
+            continue
+        if pending >= 0 and pending > best_bandwidth:
+            best_bandwidth = pending
+            best_uri = line
+        pending = -1
+    if not best_uri:
+        raise ScdlError("master playlist had no usable rendition")
+    return best_uri
+
+
 def fetch_playlist(url: str) -> str:
     body = get_bytes(url)
     text = body.decode("utf-8", "replace")
     if not text.lstrip().startswith("#EXTM3U"):
         raise ScdlError("HLS playlist was not served (got %d bytes)" % len(body))
     return text
+
+
+def resolve_media_playlist(url: str) -> tuple[str, str]:
+    """Follow one level of master playlist. Returns (media url, media text)."""
+    text = fetch_playlist(url)
+    if not is_master_playlist(text):
+        return url, text
+    variant = urllib.parse.urljoin(url, pick_master_variant(text))
+    media = fetch_playlist(variant)
+    if is_master_playlist(media):
+        raise ScdlError("playlist nesting went deeper than one level")
+    return variant, media
 
 
 def playlist_duration(text: str) -> float:
@@ -485,29 +538,59 @@ def patch_mp4_duration(path: str, seconds: float) -> int:
     return patched
 
 
-def download_hls(track: dict, row: dict, out_path: str) -> int:
+def download_hls(track: dict, row: dict, out_path: str, workers: int = 8) -> int:
     playlist_url = stream_url(track, row)
-    text = fetch_playlist(playlist_url)
+    playlist_url, text = resolve_media_playlist(playlist_url)
 
     seconds = playlist_duration(text)
     segments, init = parse_playlist(text)
     if not segments:
         raise ScdlError("HLS playlist had no segments for '%s'" % track.get("title"))
 
-    total = 0
+    urls = [urllib.parse.urljoin(playlist_url, uri) for uri in segments]
+    init_url = urllib.parse.urljoin(playlist_url, init) if init else None
+    expected = len(urls)
+
+    # A long set is hundreds of four-second segments. Keep a window of requests
+    # in flight and write them in playlist order: order matters for the MP4, the
+    # network does not care which finishes first.
+    window = max(2, min(workers, 32)) * 2
+    wrote = 0
+    started = time.monotonic()
+
     with open(out_path, "wb") as fh:
-        if init:
-            init_url = urllib.parse.urljoin(playlist_url, init)
+        if init_url:
             fh.write(get_bytes(init_url))
-        for index, uri in enumerate(segments, 1):
-            absolute = urllib.parse.urljoin(playlist_url, uri)
-            fh.write(get_bytes(absolute))
-            total += 1
-            if sys.stderr.isatty():
-                sys.stderr.write("\r  segment %d/%d" % (index, len(segments)))
-                sys.stderr.flush()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, min(workers, 32))) as pool:
+            pending: list[concurrent.futures.Future] = []
+            next_index = 0
+            try:
+                while next_index < expected or pending:
+                    while next_index < expected and len(pending) < window:
+                        pending.append(pool.submit(get_bytes, urls[next_index]))
+                        next_index += 1
+
+                    fh.write(pending.pop(0).result())
+                    wrote += 1
+                    if sys.stderr.isatty():
+                        done = wrote / expected
+                        seconds_done = seconds * done if seconds else 0
+                        elapsed = time.monotonic() - started
+                        rate = wrote / elapsed if elapsed > 0 else 0
+                        eta = (expected - wrote) / rate if rate > 0 else 0
+                        sys.stderr.write(
+                            "\r  %d/%d segments  %.0f%%  %d:%02d left   "
+                            % (wrote, expected, done * 100, int(eta) // 60, int(eta) % 60)
+                        )
+                        sys.stderr.flush()
+            except BaseException:
+                for future in pending:
+                    future.cancel()
+                raise
+
     if sys.stderr.isatty():
-        sys.stderr.write("\r" + " " * 40 + "\r")
+        sys.stderr.write("\r" + " " * 64 + "\r")
 
     size = os.path.getsize(out_path)
     if size < 2048:
@@ -526,9 +609,19 @@ def download_progressive(track: dict, row: dict, out_path: str) -> int:
 # ffmpeg
 # --------------------------------------------------------------------------- #
 
-def ffmpeg_path() -> str | None:
-    return shutil.which("ffmpeg")
+FFMPEG_CACHE_DIR = os.path.join(CACHE_DIR, "ffmpeg")
+FFMPEG_CACHE_EXE = os.path.join(FFMPEG_CACHE_DIR, "ffmpeg.exe")
 
+# BtbN's rolling master build is the smallest thing that always exists; gyan's
+# release-essentials is the fallback when GitHub is unreachable.
+FFMPEG_BUILDS = (
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
+    "ffmpeg-master-latest-win64-gpl.zip",
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+)
+
+FFMPEG_MAX_DOWNLOAD = 400 * 1024 * 1024
+FFMPEG_OVERRIDE: str | None = None
 
 FFMPEG_ARGS = {
     "mp3": ["-vn", "-c:a", "libmp3lame", "-q:a", "2"],
@@ -537,13 +630,124 @@ FFMPEG_ARGS = {
 }
 
 
-def convert(source: str, target: str, fmt: str) -> None:
-    exe = ffmpeg_path()
-    if not exe:
-        raise ScdlError(
-            "ffmpeg is not installed, so %s cannot be produced. "
-            "Use --format m4a for the untouched stream." % fmt
+def exe_runs(path: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [path, "-version"], capture_output=True, text=True, timeout=20
         )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and "ffmpeg version" in proc.stdout
+
+
+def find_ffmpeg() -> str | None:
+    if FFMPEG_OVERRIDE:
+        if exe_runs(FFMPEG_OVERRIDE):
+            return FFMPEG_OVERRIDE
+        raise ScdlError("--ffmpeg %s does not run" % FFMPEG_OVERRIDE)
+    if os.path.exists(FFMPEG_CACHE_EXE) and exe_runs(FFMPEG_CACHE_EXE):
+        return FFMPEG_CACHE_EXE
+    found = shutil.which("ffmpeg")
+    if found and exe_runs(found):
+        return found
+    return None
+
+
+def _download_ffmpeg_zip(url: str) -> str:
+    handle, temp_zip = tempfile.mkstemp(prefix="ffmpeg-", suffix=".zip")
+    os.close(handle)
+    try:
+        with _open(url) as resp, open(temp_zip, "wb") as fh:
+            declared = resp.headers.get("Content-Length")
+            total = int(declared) if declared and declared.isdigit() else 0
+            written = 0
+            while True:
+                block = resp.read(CHUNK)
+                if not block:
+                    break
+                fh.write(block)
+                written += len(block)
+                if written > FFMPEG_MAX_DOWNLOAD:
+                    raise ScdlError("ffmpeg archive is larger than expected, refusing")
+                if total and sys.stderr.isatty():
+                    sys.stderr.write(
+                        "\r  ffmpeg %.1f / %.1f MB" % (written / 1048576.0, total / 1048576.0)
+                    )
+                    sys.stderr.flush()
+        if sys.stderr.isatty():
+            sys.stderr.write("\r" + " " * 44 + "\r")
+        return temp_zip
+    except BaseException:
+        os.unlink(temp_zip)
+        raise
+
+
+def _extract_ffmpeg(zip_path: str, destination: str) -> None:
+    with zipfile.ZipFile(zip_path) as archive:
+        member = None
+        for info in archive.infolist():
+            if info.filename.replace("\\", "/").endswith("/bin/ffmpeg.exe"):
+                if info.file_size > FFMPEG_MAX_DOWNLOAD:
+                    raise ScdlError("ffmpeg.exe inside the archive is implausibly large")
+                member = info
+                break
+        if member is None:
+            raise ScdlError("that archive had no bin/ffmpeg.exe in it")
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        temp_target = destination + ".part"
+        with archive.open(member) as src, open(temp_target, "wb") as dst:
+            shutil.copyfileobj(src, dst, CHUNK)
+    os.replace(temp_target, destination)
+
+
+def fetch_ffmpeg() -> str:
+    os.makedirs(FFMPEG_CACHE_DIR, exist_ok=True)
+    errors = []
+    for url in FFMPEG_BUILDS:
+        print("  fetching ffmpeg from %s" % urllib.parse.urlsplit(url).hostname)
+        try:
+            zip_path = _download_ffmpeg_zip(url)
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError, ScdlError) as exc:
+            errors.append("%s: %s" % (urllib.parse.urlsplit(url).hostname, exc))
+            continue
+        try:
+            _extract_ffmpeg(zip_path, FFMPEG_CACHE_EXE)
+        except (zipfile.BadZipFile, OSError, ScdlError) as exc:
+            errors.append("%s: %s" % (urllib.parse.urlsplit(url).hostname, exc))
+            continue
+        finally:
+            try:
+                os.unlink(zip_path)
+            except OSError:
+                pass
+        if not exe_runs(FFMPEG_CACHE_EXE):
+            os.unlink(FFMPEG_CACHE_EXE)
+            errors.append("%s: extracted exe does not run" % urllib.parse.urlsplit(url).hostname)
+            continue
+        print("  cached at %s" % FFMPEG_CACHE_EXE)
+        return FFMPEG_CACHE_EXE
+    raise ScdlError(
+        "could not fetch ffmpeg (%s). Use --format m4a for the untouched stream."
+        % "; ".join(errors)
+    )
+
+
+def ensure_ffmpeg(allow_fetch: bool = True) -> str:
+    found = find_ffmpeg()
+    if found:
+        return found
+    if not allow_fetch:
+        raise ScdlError(
+            "ffmpeg is not installed and --no-fetch-ffmpeg was passed. "
+            "Use --format m4a for the untouched stream."
+        )
+    return fetch_ffmpeg()
+
+
+def convert(source: str, target: str, fmt: str, ffmpeg: str | None = None) -> None:
+    exe = ffmpeg or find_ffmpeg()
+    if not exe:
+        raise ScdlError("ffmpeg is not available, so %s cannot be produced" % fmt)
     args = [
         exe, "-hide_banner", "-loglevel", "error", "-y",
         "-i", source, *FFMPEG_ARGS[fmt], target,
@@ -600,40 +804,78 @@ def describe(track: dict) -> str:
     return "%s - %s (%d:%02d)" % (artist, track.get("title") or "?", seconds // 60, seconds % 60)
 
 
-def download_track(track: dict, out_dir: str, fmt: str) -> str:
+def artist_folder(out_dir: str, track: dict) -> str:
+    user = track.get("user") if isinstance(track.get("user"), dict) else {}
+    artist = user.get("username") or user.get("full_name") or "SoundCloud"
+    folder = os.path.join(out_dir, safe_name(artist, 60))
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def existing_target(out_dir: str, track: dict, ext: str) -> str | None:
+    """The same track already on disk, if there is one."""
+    name = track_filename(track, ext)
+    candidate = os.path.join(out_dir, name)
+    return candidate if os.path.exists(candidate) else None
+
+
+def download_track(
+    track: dict,
+    out_dir: str,
+    fmt: str,
+    workers: int = 8,
+    skip_existing: bool = False,
+    by_artist: bool = False,
+    ffmpeg: str | None = None,
+    fetch_ffmpeg: bool = True,
+) -> str:
     row, container = choose(track)
 
     if fmt == "auto":
         fmt = container
 
+    folder = artist_folder(out_dir, track) if by_artist else out_dir
+
+    if skip_existing:
+        already = existing_target(folder, track, fmt)
+        if already:
+            print("  already have: %s" % already)
+            return already
+
     wanted_ext = fmt
     needs_convert = wanted_ext != container
 
-    if needs_convert and not ffmpeg_path():
-        raise ScdlError(
-            "track '%s' only offers %s, and %s needs ffmpeg which is not installed."
-            % (track.get("title", "?"), container, fmt)
-        )
+    exe = None
+    if needs_convert:
+        exe = ensure_ffmpeg(fetch_ffmpeg)
+        if not exe:
+            raise ScdlError(
+                "track '%s' only offers %s, and %s needs ffmpeg which is not installed."
+                % (track.get("title", "?"), container, fmt)
+            )
 
     print("  %s" % describe(track))
     print("  stream: %s (%s)" % (row["preset"], row["protocol"]))
 
-    working_ext = container
-    target = unique_path(out_dir, track_filename(track, wanted_ext))
-    temp = target + ".part"
-    temp = temp[:-len(wanted_ext)] + working_ext + ".part"
+    target = unique_path(folder, track_filename(track, wanted_ext))
+    stem = os.path.splitext(target)[0]
+    temp = stem + "." + container + ".part"
 
     try:
         if row["protocol"] == "hls":
-            size = download_hls(track, row, temp)
+            size = download_hls(track, row, temp, workers=workers)
         else:
             size = download_progressive(track, row, temp)
         print("  wrote: %.1f MB" % (size / 1048576.0))
 
         if needs_convert:
-            final_temp = target + ".src"
+            final_temp = stem + "." + container + ".src"
             os.replace(temp, final_temp)
-            convert(final_temp, target, wanted_ext)
+            try:
+                convert(final_temp, target, wanted_ext, exe)
+            finally:
+                if os.path.exists(final_temp):
+                    os.unlink(final_temp)
             print("  converted to %s" % wanted_ext)
         else:
             os.replace(temp, target)
@@ -716,9 +958,56 @@ def main(argv: list[str]) -> int:
         help="auto keeps the source container (default)",
     )
     parser.add_argument(
+        "--version", action="version", version="scdl " + VERSION
+    )
+    parser.add_argument(
         "--info", action="store_true", help="list available streams, download nothing"
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=8,
+        help="parallel segment fetches for HLS tracks (default 8, max 32)",
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="leave a track alone when the target file is already there",
+    )
+    parser.add_argument(
+        "--artist-folders",
+        action="store_true",
+        help="write each track into a folder named after its artist",
+    )
+    parser.add_argument(
+        "--ffmpeg",
+        metavar="PATH",
+        help="use this ffmpeg.exe instead of looking for one",
+    )
+    parser.add_argument(
+        "--fetch-ffmpeg",
+        action="store_true",
+        help="download a static ffmpeg now and cache it, then exit",
+    )
+    parser.add_argument(
+        "--no-fetch-ffmpeg",
+        action="store_true",
+        help="never download ffmpeg; fail instead when a conversion needs it",
+    )
     args = parser.parse_args(argv)
+
+    global FFMPEG_OVERRIDE
+    if args.ffmpeg:
+        FFMPEG_OVERRIDE = os.path.abspath(args.ffmpeg)
+
+    if args.fetch_ffmpeg:
+        try:
+            path = ensure_ffmpeg(allow_fetch=True)
+        except ScdlError as exc:
+            print("error: %s" % exc, file=sys.stderr)
+            return 1
+        print("ffmpeg ready: %s" % path)
+        return 0
 
     if not args.urls:
         parser.print_help()
@@ -728,6 +1017,7 @@ def main(argv: list[str]) -> int:
     if not args.info:
         os.makedirs(out_dir, exist_ok=True)
 
+    workers = max(1, min(args.workers, 32))
     failures = 0
     written = 0
 
@@ -745,7 +1035,15 @@ def main(argv: list[str]) -> int:
                 continue
             for track in tracks:
                 try:
-                    path = download_track(track, out_dir, args.format)
+                    path = download_track(
+                        track,
+                        out_dir,
+                        args.format,
+                        workers=workers,
+                        skip_existing=args.skip_existing,
+                        by_artist=args.artist_folders,
+                        fetch_ffmpeg=not args.no_fetch_ffmpeg,
+                    )
                     print("  saved: %s" % path)
                     written += 1
                 except ScdlError as exc:
